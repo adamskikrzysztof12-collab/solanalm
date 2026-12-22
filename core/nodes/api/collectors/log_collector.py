@@ -42,7 +42,7 @@ class LogHandler(logging.Handler):
         """Capture a log record"""
         try:
             entry = LogEntry(
-                timestamp=datetime.fromtimestamp(record.created),
+                timestamp=datetime.fromtimestamp(record.created, timezone.utc),
                 level=record.levelname,
                 source=record.name,
                 message=record.getMessage(),

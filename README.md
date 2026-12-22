@@ -305,7 +305,14 @@ REDIS_URL=redis://localhost:6379
 OPENAI_API_KEY=your-openai-key
 ANTHROPIC_API_KEY=your-anthropic-key
 COHERE_API_KEY=your-cohere-key
+
+# Node endpoint advertised to the gateway (optional)
+PUBLIC_URL=https://node.example.com   # full URL, used verbatim
+ADVERTISE_HOST=node.internal          # host only; defaults to 127.0.0.1 for 0.0.0.0 binds
 ```
+
+The gateway checks `<endpoint_url>/health` before registering a node, so a node
+advertises a reachable address instead of its `0.0.0.0` bind address.
 
 ### Node configuration
 

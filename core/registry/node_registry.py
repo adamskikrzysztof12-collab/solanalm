@@ -8,6 +8,7 @@ import asyncio
 import logging
 from typing import Optional, List, Dict, Any
 from datetime import datetime, timedelta
+from urllib.parse import urlparse
 import aiohttp
 import json
 
@@ -20,6 +21,9 @@ from core.models.schemas import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Bind addresses that cannot be dialed by another host.
+_WILDCARD_HOSTS = {"0.0.0.0", "::", "0:0:0:0:0:0:0:0"}
 
 
 class NodeRegistry:
@@ -53,7 +57,13 @@ class NodeRegistry:
 
         # Validate node endpoint
         if not await self._validate_node_endpoint(capabilities.endpoint_url):
-            raise ValueError(f"Node endpoint {capabilities.endpoint_url} is not accessible")
+            problem = self._endpoint_problem(capabilities.endpoint_url)
+            detail = f": {problem}" if problem else ""
+            raise ValueError(
+                f"Node endpoint {capabilities.endpoint_url} is not accessible"
+                f"{detail}. Set the node's PUBLIC_URL or ADVERTISE_HOST to an "
+                "address the gateway can reach."
+            )
 
         # Initialize metrics
         self.node_metrics[node_id] = {
@@ -220,8 +230,22 @@ class NodeRegistry:
             network_uptime=1.0  # TODO: Calculate actual uptime
         )
 
+    @staticmethod
+    def _endpoint_problem(endpoint: str) -> Optional[str]:
+        """Return why an endpoint URL cannot be used, or None when it is valid."""
+        parsed = urlparse(endpoint)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return "endpoint must be an http(s) URL with a host"
+        if parsed.hostname in _WILDCARD_HOSTS:
+            return f"endpoint advertises the unreachable wildcard address {parsed.hostname}"
+        return None
+
     async def _validate_node_endpoint(self, endpoint: str) -> bool:
         """Validate that a node endpoint is accessible"""
+        problem = self._endpoint_problem(endpoint)
+        if problem:
+            logger.warning(f"Node endpoint validation failed for {endpoint}: {problem}")
+            return False
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(f"{endpoint}/health", timeout=5) as response:

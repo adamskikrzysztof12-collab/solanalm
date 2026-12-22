@@ -23,8 +23,7 @@ from core.registry.node_registry import NodeRegistry
 HARDWARE = dict(cpu_cores=4, ram_gb=8, storage_gb=512, network_speed_mbps=100)
 
 
-@pytest.fixture(params=["inference", "proxy", "training"])
-def node(request, monkeypatch):
+def _load_node_module(monkeypatch, kind):
     # Load actual node source under a private name, without caching fake ML
     # dependencies in production modules or masking other tests' imports.
     torch = ModuleType("torch")
@@ -59,12 +58,10 @@ def node(request, monkeypatch):
         Path(__file__).resolve().parents[1]
         / "core"
         / "nodes"
-        / request.param
+        / kind
         / "node.py"
     )
-    spec = importlib.util.spec_from_file_location(
-        f"_registration_{request.param}", path
-    )
+    spec = importlib.util.spec_from_file_location(f"_registration_{kind}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     api = SimpleNamespace(
@@ -73,6 +70,12 @@ def node(request, monkeypatch):
         event_emitter=SimpleNamespace(emit_gateway_status=AsyncMock()),
     )
     monkeypatch.setattr(module, "NodeAPIRouter", Mock(return_value=api))
+    return module
+
+
+@pytest.fixture(params=["inference", "proxy", "training"])
+def node(request, monkeypatch):
+    module = _load_node_module(monkeypatch, request.param)
     cls = getattr(module, f"{request.param.title()}Node")
     instance = cls(
         node_id="node-18",
@@ -83,6 +86,11 @@ def node(request, monkeypatch):
         instance.available_models = list(instance.api_configs)
     instance.is_ready = True
     return instance
+
+
+@pytest.fixture
+def inference_module(monkeypatch):
+    return _load_node_module(monkeypatch, "inference")
 
 
 @pytest.mark.asyncio
@@ -188,6 +196,194 @@ async def test_register_failure(node, transport, failure, caplog):
     assert transport.url == "http://gateway.invalid/nodes/register"
     assert transport.closed
     assert "failed" in caplog.text.lower()
+
+
+def _make_inference(module, monkeypatch, **kwargs):
+    monkeypatch.delenv("PUBLIC_URL", raising=False)
+    monkeypatch.delenv("ADVERTISE_HOST", raising=False)
+    for key, value in kwargs.pop("env", {}).items():
+        monkeypatch.setenv(key, value)
+    kwargs.setdefault("node_id", "node-66")
+    kwargs.setdefault("wallet_address", "node-wallet")
+    kwargs.setdefault("gateway_url", "http://gateway.invalid")
+    node = module.InferenceNode(**kwargs)
+    node.is_ready = True
+    return node
+
+
+@pytest.mark.asyncio
+async def test_inference_endpoint_defaults_to_reachable_address(inference_module, monkeypatch):
+    node = _make_inference(inference_module, monkeypatch)
+    assert node.host == "0.0.0.0"
+    caps = await node.get_node_capabilities()
+    assert caps.endpoint_url == f"http://127.0.0.1:{node.port}"
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected",
+    [
+        ({}, "http://127.0.0.1:8100"),
+        ({"host": "10.0.0.5"}, "http://10.0.0.5:8100"),
+        ({"port": 9000}, "http://127.0.0.1:9000"),
+        ({"public_url": "https://node.example.com/"}, "https://node.example.com"),
+        ({"advertise_host": "node.internal"}, "http://node.internal:8100"),
+        ({"env": {"PUBLIC_URL": "https://env.example.com/"}}, "https://env.example.com"),
+        ({"env": {"ADVERTISE_HOST": "env.internal"}}, "http://env.internal:8100"),
+        (
+            {"advertise_host": "node.internal", "env": {"PUBLIC_URL": "https://env.example.com"}},
+            "https://env.example.com",
+        ),
+    ],
+)
+def test_inference_advertised_endpoint(inference_module, monkeypatch, kwargs, expected):
+    instance = _make_inference(inference_module, monkeypatch, **kwargs)
+    assert instance.endpoint_url == expected
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"public_url": "ftp://node.example.com"}, "public_url"),
+        ({"public_url": "node.example.com"}, "public_url"),
+        ({"advertise_host": "0.0.0.0"}, "advertise_host"),
+        ({"env": {"ADVERTISE_HOST": "::"}}, "advertise_host"),
+    ],
+)
+def test_inference_rejects_unreachable_advertised_address(
+    inference_module, monkeypatch, kwargs, match
+):
+    with pytest.raises(ValueError, match=match):
+        _make_inference(inference_module, monkeypatch, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_initialize_does_not_register(inference_module, monkeypatch):
+    node = _make_inference(inference_module, monkeypatch)
+    tokenizer = SimpleNamespace(pad_token=None, eos_token="</s>")
+    model = SimpleNamespace(eval=Mock())
+    model.to = Mock(return_value=model)
+    monkeypatch.setattr(
+        inference_module,
+        "AutoTokenizer",
+        SimpleNamespace(from_pretrained=Mock(return_value=tokenizer)),
+    )
+    monkeypatch.setattr(
+        inference_module,
+        "AutoModelForCausalLM",
+        SimpleNamespace(from_pretrained=Mock(return_value=model)),
+    )
+    node.is_ready = False
+    register = AsyncMock()
+    monkeypatch.setattr(node, "register_with_gateway", register)
+
+    await node.initialize()
+
+    assert node.is_ready
+    register.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_run_registers_only_after_server_is_listening(inference_module, monkeypatch):
+    node = _make_inference(inference_module, monkeypatch)
+    events = []
+    servers = []
+
+    class FakeServer:
+        def __init__(self, config):
+            self.config = config
+            self.started = False
+            self.should_exit = False
+            servers.append(self)
+
+        async def serve(self):
+            events.append("listening")
+            await asyncio.sleep(0)
+            self.started = True
+            while not self.should_exit:
+                await asyncio.sleep(0.01)
+
+    async def fake_register():
+        events.append(("register", servers[0].started))
+
+    monkeypatch.setattr(inference_module.uvicorn, "Server", FakeServer)
+    monkeypatch.setattr(node, "register_with_gateway", fake_register)
+
+    task = asyncio.create_task(node.run())
+    for _ in range(200):
+        if any(isinstance(event, tuple) for event in events):
+            break
+        await asyncio.sleep(0.01)
+
+    assert events == ["listening", ("register", True)]
+    servers[0].should_exit = True
+    await asyncio.wait_for(task, timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_run_surfaces_startup_failure_without_registering(
+    inference_module, monkeypatch
+):
+    node = _make_inference(inference_module, monkeypatch)
+
+    class FailingServer:
+        def __init__(self, config):
+            self.started = False
+            self.should_exit = False
+
+        async def serve(self):
+            raise RuntimeError("address already in use")
+
+    register = AsyncMock()
+    monkeypatch.setattr(inference_module.uvicorn, "Server", FailingServer)
+    monkeypatch.setattr(node, "register_with_gateway", register)
+
+    with pytest.raises(RuntimeError, match="address already in use"):
+        await node.run()
+    register.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["http://0.0.0.0:8100", "http://[::]:8100"])
+async def test_register_rejects_wildcard_endpoint(endpoint, monkeypatch):
+    registry = NodeRegistry()
+    session = Mock(side_effect=AssertionError("must not probe a wildcard address"))
+    monkeypatch.setattr("aiohttp.ClientSession", session)
+    caps = NodeCapabilities(
+        node_type=NodeType.INFERENCE,
+        wallet_address="wallet",
+        endpoint_url=endpoint,
+        supported_models=["model"],
+        hardware=HARDWARE,
+        pricing=dict(per_request=0.001, per_token=0.0001),
+    )
+
+    with pytest.raises(ValueError, match="wildcard"):
+        await registry.register_node(caps)
+
+    assert registry.nodes == {}
+    session.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["node.invalid:8100", "ftp://node.invalid"])
+async def test_register_rejects_non_http_endpoint(endpoint, monkeypatch):
+    registry = NodeRegistry()
+    session = Mock(side_effect=AssertionError("must not probe an invalid URL"))
+    monkeypatch.setattr("aiohttp.ClientSession", session)
+    caps = NodeCapabilities(
+        node_type=NodeType.INFERENCE,
+        wallet_address="wallet",
+        endpoint_url=endpoint,
+        supported_models=["model"],
+        hardware=HARDWARE,
+        pricing=dict(per_request=0.001, per_token=0.0001),
+    )
+
+    with pytest.raises(ValueError, match="http"):
+        await registry.register_node(caps)
+
+    assert registry.nodes == {}
+    session.assert_not_called()
 
 
 @pytest.mark.parametrize("node_type", list(NodeType))

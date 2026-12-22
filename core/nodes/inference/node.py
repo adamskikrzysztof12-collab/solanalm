@@ -78,6 +78,11 @@ class InferenceNode:
         self.model: Optional[Any] = None
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
 
+        # Only max_concurrent_requests generations may run at once; requests
+        # beyond that are rejected so the gateway can route them elsewhere.
+        self.max_concurrent_requests = 1
+        self._inference_slots = asyncio.Semaphore(self.max_concurrent_requests)
+
         # Status
         self.is_ready = False
         self.is_paused = False
@@ -143,23 +148,28 @@ class InferenceNode:
         async def get_capabilities():
             return await self.get_node_capabilities()
 
+    def _load_model(self):
+        """Blocking tokenizer/model load; run it in a worker thread."""
+        tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+        model = AutoModelForCausalLM.from_pretrained(self.model_name)
+
+        # Add padding token if it doesn't exist
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+
+        # Move model to device
+        model = model.to(self.device)
+        model.eval()
+        return tokenizer, model
+
     async def initialize(self):
         """Initialize the node and load the model"""
         logger.info(f"Initializing inference node {self.node_id}")
 
         try:
-            # Load tokenizer and model
+            # Load tokenizer and model off the event loop so /health stays reachable
             logger.info(f"Loading model: {self.model_name}")
-            self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-            self.model = AutoModelForCausalLM.from_pretrained(self.model_name)
-
-            # Add padding token if it doesn't exist
-            if self.tokenizer.pad_token is None:
-                self.tokenizer.pad_token = self.tokenizer.eos_token
-
-            # Move model to device
-            self.model = self.model.to(self.device)
-            self.model.eval()
+            self.tokenizer, self.model = await asyncio.to_thread(self._load_model)
 
             self.is_ready = True
             logger.info(f"Model loaded successfully on {self.device}")
@@ -176,35 +186,63 @@ class InferenceNode:
         if self.is_paused:
             raise HTTPException(status_code=503, detail="Node is paused")
 
+        # Do not queue past max_concurrent_requests: reject immediately so the
+        # gateway can retry on another node.
+        if self._inference_slots.locked():
+            raise HTTPException(
+                status_code=503,
+                detail="Node is at capacity",
+                headers={"Retry-After": "1"},
+            )
+        await self._inference_slots.acquire()
+        try:
+            return await self._process_inference(request)
+        finally:
+            self._inference_slots.release()
+
+    def _generate(self, prompt: str, max_new_tokens: int, temperature: float, top_p: float):
+        """Blocking tokenizer/model generation; run it in a worker thread."""
+        # Tokenize input
+        inputs = self.tokenizer(
+            prompt,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=512
+        ).to(self.device)
+        prompt_tokens = len(inputs.input_ids[0])
+
+        # Generate response
+        with torch.no_grad():
+            outputs = self.model.generate(
+                inputs.input_ids,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                do_sample=True,
+                pad_token_id=self.tokenizer.eos_token_id
+            )
+
+        # Decode response
+        generated_text = self.tokenizer.decode(
+            outputs[0], skip_special_tokens=True
+        )
+        tokens_generated = len(outputs[0]) - len(inputs.input_ids[0])
+        return prompt_tokens, tokens_generated, generated_text
+
+    async def _process_inference(self, request: InferenceRequest) -> InferenceResponse:
+        """Run one admitted inference request (a concurrency slot is held)."""
         start_time = time.time()
         prompt_tokens = 0
 
         try:
-            # Tokenize input
-            inputs = self.tokenizer(
+            # Run the blocking model work off the event loop
+            prompt_tokens, tokens_generated, generated_text = await asyncio.to_thread(
+                self._generate,
                 request.prompt,
-                return_tensors="pt",
-                padding=True,
-                truncation=True,
-                max_length=512
-            ).to(self.device)
-
-            prompt_tokens = len(inputs.input_ids[0])
-
-            # Generate response
-            with torch.no_grad():
-                outputs = self.model.generate(
-                    inputs.input_ids,
-                    max_new_tokens=min(request.max_tokens, 100),  # Limit for safety
-                    temperature=request.temperature,
-                    top_p=request.top_p,
-                    do_sample=True,
-                    pad_token_id=self.tokenizer.eos_token_id
-                )
-
-            # Decode response
-            generated_text = self.tokenizer.decode(
-                outputs[0], skip_special_tokens=True
+                min(request.max_tokens, 100),  # Limit for safety
+                request.temperature,
+                request.top_p,
             )
 
             # Extract only the new tokens (remove input prompt)
@@ -214,7 +252,6 @@ class InferenceNode:
                 response_text = generated_text.strip()
 
             processing_time = time.time() - start_time
-            tokens_generated = len(outputs[0]) - len(inputs.input_ids[0])
 
             # Update stats
             self.stats["requests_served"] += 1
@@ -310,7 +347,7 @@ class InferenceNode:
             hardware=hardware,
             pricing=pricing,
             supported_models=[self.model_name],
-            max_concurrent_requests=1,
+            max_concurrent_requests=self.max_concurrent_requests,
             status=NodeStatus.ONLINE if self.is_ready else NodeStatus.OFFLINE,
             total_requests_served=self.stats["requests_served"],
             success_rate=self._calculate_success_rate()

@@ -6,9 +6,11 @@ Serves local LLM inference requests and handles registration with the gateway.
 
 import asyncio
 import logging
+import os
 import time
 from datetime import datetime
 from typing import Optional, Dict, Any
+from urllib.parse import urlsplit
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from fastapi import FastAPI, HTTPException
@@ -28,6 +30,9 @@ from core.nodes.api import NodeAPIRouter
 
 logger = logging.getLogger(__name__)
 
+# A server can bind to a wildcard address, but a peer cannot connect to it.
+_WILDCARD_HOSTS = {"", "0.0.0.0", "::", "[::]"}
+
 
 class InferenceNode:
     """Local inference node that serves LLM requests"""
@@ -39,7 +44,9 @@ class InferenceNode:
         gateway_url: str,
         model_name: str = "microsoft/DialoGPT-small",  # Lightweight model for testing
         host: str = "0.0.0.0",
-        port: int = 8100
+        port: int = 8100,
+        public_url: Optional[str] = None,
+        advertise_host: Optional[str] = None,
     ):
         self.node_id = node_id
         self.wallet_address = wallet_address
@@ -47,6 +54,23 @@ class InferenceNode:
         self.model_name = model_name
         self.host = host
         self.port = port
+
+        # Address registered with the gateway. The bind host above may be a
+        # wildcard, which is not a reachable endpoint for the gateway.
+        self.public_url = (public_url or os.getenv("PUBLIC_URL") or "").rstrip("/") or None
+        if self.public_url:
+            parsed = urlsplit(self.public_url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise ValueError(
+                    f"public_url must be an http(s) URL with a host, got {self.public_url!r}"
+                )
+        advertise = advertise_host or os.getenv("ADVERTISE_HOST") or ""
+        if advertise in _WILDCARD_HOSTS and advertise:
+            raise ValueError(
+                f"advertise_host must be a reachable host, not {advertise!r}; "
+                "the gateway cannot connect to a wildcard address"
+            )
+        self.advertise_host = advertise or None
 
         # Model components
         self.tokenizer: Optional[Any] = None
@@ -61,6 +85,7 @@ class InferenceNode:
         self.is_ready = False
         self.is_paused = False
         self.gateway_connected = False
+        self.registered_with_gateway = False
         self.start_time = datetime.utcnow()
         self.node_type = NodeType.INFERENCE
         self.stats = {
@@ -73,6 +98,18 @@ class InferenceNode:
         # Initialize Node API Router for dashboard
         self.node_api = NodeAPIRouter(self)
         self.node_api.mount_to_app(self.app)
+
+    @property
+    def endpoint_url(self) -> str:
+        """Reachable URL advertised to the gateway during registration."""
+        if self.public_url:
+            return self.public_url
+        host = self.advertise_host or self.host
+        if host in _WILDCARD_HOSTS:
+            host = "127.0.0.1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return f"http://{host}:{self.port}"
 
     def _setup_routes(self):
         """Setup FastAPI routes"""
@@ -114,9 +151,6 @@ class InferenceNode:
 
             self.is_ready = True
             logger.info(f"Model loaded successfully on {self.device}")
-
-            # Register with gateway
-            await self.register_with_gateway()
 
         except Exception as e:
             logger.error(f"Failed to initialize inference node: {e}")
@@ -260,7 +294,7 @@ class InferenceNode:
             node_id=self.node_id,
             node_type=NodeType.INFERENCE,
             wallet_address=self.wallet_address,
-            endpoint_url=f"http://{self.host}:{self.port}",
+            endpoint_url=self.endpoint_url,
             hardware=hardware,
             pricing=pricing,
             supported_models=[self.model_name],
@@ -302,7 +336,7 @@ class InferenceNode:
             await self.node_api.event_emitter.emit_gateway_status(False)
 
     async def run(self):
-        """Start the inference node server"""
+        """Start the server, then register once it is accepting connections."""
         logger.info(f"Starting inference node on {self.host}:{self.port}")
 
         config = uvicorn.Config(
@@ -312,7 +346,22 @@ class InferenceNode:
             log_level="info"
         )
         server = uvicorn.Server(config)
-        await server.serve()
+        serve_task = asyncio.create_task(server.serve())
+        try:
+            while not server.started:
+                if serve_task.done():
+                    # Startup failed (e.g. port in use); surface that error.
+                    await serve_task
+                    return
+                await asyncio.sleep(0.05)
+
+            # The gateway checks /health during registration, so the listener
+            # must be bound before we announce the endpoint.
+            await self.register_with_gateway()
+            await serve_task
+        finally:
+            server.should_exit = True
+            await asyncio.gather(serve_task, return_exceptions=True)
 
 
 async def main():
@@ -326,6 +375,16 @@ async def main():
     parser.add_argument("--gateway", default="http://localhost:8001", help="Gateway URL")
     parser.add_argument("--model", default="microsoft/DialoGPT-small", help="Model to serve")
     parser.add_argument("--port", type=int, default=8100, help="Port to run on")
+    parser.add_argument(
+        "--public-url",
+        default=None,
+        help="Full public URL advertised to the gateway (overrides PUBLIC_URL)",
+    )
+    parser.add_argument(
+        "--advertise-host",
+        default=None,
+        help="Host advertised to the gateway (overrides ADVERTISE_HOST)",
+    )
 
     args = parser.parse_args()
 
@@ -335,7 +394,9 @@ async def main():
         wallet_address=args.wallet,
         gateway_url=args.gateway,
         model_name=args.model,
-        port=args.port
+        port=args.port,
+        public_url=args.public_url,
+        advertise_host=args.advertise_host,
     )
 
     try:
